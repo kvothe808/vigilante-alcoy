@@ -76,6 +76,15 @@ class Bloqueado(RuntimeError):
     """Iberdrola ha rechazado la consulta (normalmente 403 del antibots)."""
 
 
+class SinDatos(RuntimeError):
+    """Iberdrola ha contestado, pero con la respuesta vacía.
+
+    Desde diciembre de 2026 le pasa a getDatosPuntoRecarga (el detalle de
+    cada toma), incluso en su propio mapa. Entonces se usa el estado general
+    de cada cargador, que viene en la lista.
+    """
+
+
 class Iberdrola:
     def __init__(self) -> None:
         # curl_cffi imita la "huella" de un Chrome real, lo que ayuda a pasar
@@ -117,7 +126,9 @@ class Iberdrola:
             raise Bloqueado(f"{op}: HTTP 403")
         if r.status_code != 200:
             raise RuntimeError(f"{op}: HTTP {r.status_code}")
-        if "json" not in r.headers.get("content-type", ""):
+        if not (r.content or b"").strip():
+            raise SinDatos(f"{op}: respuesta vacía")
+        if "json" not in (r.headers.get("content-type") or ""):
             raise Bloqueado(f"{op}: respuesta no JSON")
         cuerpo = r.json()
         if cuerpo.get("errorAjax") or cuerpo.get("serviceException"):
@@ -154,6 +165,15 @@ def tomas(punto: dict) -> list[dict]:
     loc = punto.get("locationData") or {}
     if NOMBRES.get(loc.get("cuprId"), "").lower() == "ignorar":
         return []
+    if punto.get("_general"):
+        # Sin detalle por toma: un único estado para todo el cargador.
+        # Tampoco hay precio, así que si hay nombres.txt solo se tienen en
+        # cuenta los cargadores que aparecen en él (los gratuitos).
+        if NOMBRES and loc.get("cuprId") not in NOMBRES:
+            return []
+        estado = (punto.get("cpStatus") or {}).get("statusCode") or "DESCONOCIDO"
+        return [{"clave": f"{loc.get('cuprId')}-general", "num": 0, "estado": estado,
+                 "tipo": None, "kw": None, "precio": None}]
     salida = []
     for n, ls in enumerate(punto.get("logicalSocket") or [], start=1):
         fisicas = ls.get("physicalSocket") or [{}]
@@ -217,7 +237,21 @@ def enlace_mapa(punto: dict) -> str:
     return f"https://www.google.com/maps/search/?api=1&query={loc.get('latitude')},{loc.get('longitude')}"
 
 
+ESTADOS_GENERAL = {
+    "AVAILABLE": "🟢 libre (al menos una toma)",
+    "OCCUPIED": "🔴 ocupado",
+    "EV_CONNECTED": "🔴 ocupado",
+    "RESERVED": "🟡 reservado",
+    "OUT_OF_SERVICE": "⚫ fuera de servicio",
+}
+
+AVISO_GENERAL = ("ℹ️ Iberdrola no está dando ahora el detalle de cada toma, "
+                 "así que muestro el estado general de cada cargador.")
+
+
 def describe_toma(t: dict) -> str:
+    if t["num"] == 0:
+        return "  " + ESTADOS_GENERAL.get(t["estado"], t["estado"].lower())
     extra = ", ".join(x for x in (t["tipo"], f"{t['kw']} kW" if t["kw"] else None) if x)
     estado = ESTADOS.get(t["estado"], t["estado"].lower())
     return f"  Toma {t['num']}{f' ({extra})' if extra else ''}: {estado}"
@@ -231,7 +265,11 @@ def resumen(puntos: list[dict]) -> str:
         cid = (p.get("locationData") or {}).get("cuprId")
         lineas.append(f"📍 <b>{nombre(p)}</b> <i>(id {cid})</i>")
         lineas += [describe_toma(t) for t in tomas(p)] or ["  (sin datos de tomas)"]
-    return "\n".join(lineas) if lineas else "No he encontrado cargadores de Iberdrola en la zona."
+    if not lineas:
+        return "No he encontrado cargadores de Iberdrola en la zona."
+    if es_general(puntos):
+        lineas.append("\n" + AVISO_GENERAL)
+    return "\n".join(lineas)
 
 
 def libres(puntos: list[dict]) -> list[tuple[dict, dict]]:
@@ -247,6 +285,8 @@ def aviso_libre(encontrados: list[tuple[dict, dict]]) -> str:
             vistos.add(cid)
             lineas.append(f"📍 <b>{nombre(p)}</b> · <a href=\"{enlace_mapa(p)}\">mapa</a>")
         lineas.append(describe_toma(t))
+    if es_general([p for p, _ in encontrados]):
+        lineas.append("\n" + AVISO_GENERAL)
     lineas.append("\nHe dejado de vigilar. Escribe /vigilar si lo necesitas otra vez.")
     return "\n".join(lineas)
 
@@ -330,14 +370,43 @@ def aplicar_filtro(puntos: list[dict], filtro: str) -> tuple[list[dict], list[st
     return elegidos, sin_coincidencia
 
 
-def consultar(api: Iberdrola, ids: list[int]) -> list[dict]:
-    """Consulta con un reintento (recalentando cookies) si hay bloqueo."""
+def detalle_con_reintento(api: Iberdrola, ids: list[int]) -> list[dict]:
+    """Detalle por toma, con un reintento (recalentando cookies) si hay bloqueo."""
     try:
-        return api.detalle(ids)
+        puntos = api.detalle(ids)
     except Bloqueado:
         api.calentar()
         time.sleep(5)
-        return api.detalle(ids)
+        puntos = api.detalle(ids)
+    if ids and not puntos:
+        raise SinDatos("getDatosPuntoRecarga: lista vacía")
+    return puntos
+
+
+def estado_general(api: Iberdrola, ids: list[int]) -> list[dict]:
+    """Plan B: el estado de cada cargador tal como viene en la lista del mapa."""
+    puntos = [p for p in api.listar(leer_zona())
+              if (p.get("locationData") or {}).get("cuprId") in ids]
+    for p in puntos:
+        p["_general"] = True
+    return puntos
+
+
+def consultar(api: Iberdrola, ids: list[int]) -> list[dict]:
+    """Primero intenta el detalle por toma; si Iberdrola no lo da, el estado general.
+
+    Se reintenta el detalle en cada consulta, así el bot vuelve solo al modo
+    detallado en cuanto Iberdrola lo arregle.
+    """
+    try:
+        return detalle_con_reintento(api, ids)
+    except SinDatos as e:
+        print(f"Sin detalle ({e}); uso el estado general", file=sys.stderr)
+        return estado_general(api, ids)
+
+
+def es_general(puntos: list[dict]) -> bool:
+    return any(p.get("_general") for p in puntos)
 
 
 def main() -> int:
