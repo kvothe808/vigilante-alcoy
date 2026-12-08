@@ -159,9 +159,18 @@ class AppIberdrola:
                 if (p.get("locationData") or {}).get("chargePointTypeCode") in ("P", None)]
 
     def detalle(self, ids: list[int]) -> list[dict]:
+        # Con muchos ids a la vez el servidor da error 500 (comprobado con 24);
+        # de 3 en 3 funciona. Si un grupo falla, se reintenta de uno en uno.
         salida: list[dict] = []
-        for i in range(0, len(ids), 20):
-            salida += self._post("getChargePoint", {"cuprId": ids[i:i + 20]})
+        for i in range(0, len(ids), 3):
+            grupo = ids[i:i + 3]
+            try:
+                salida += self._post("getChargePoint", {"cuprId": grupo})
+            except RuntimeError as e:
+                if len(grupo) == 1 or isinstance(e, Bloqueado):
+                    raise
+                for cid in grupo:
+                    salida += self._post("getChargePoint", {"cuprId": [cid]})
         return salida
 
 
@@ -424,6 +433,11 @@ def obtener_ids(api: Iberdrola) -> list[int]:
     fijos = os.environ.get("CUPR_IDS", "").strip()
     if fijos:
         return [int(x) for x in fijos.replace(" ", "").split(",") if x]
+    # Si hay nombres.txt, solo interesan esos cargadores (sin los "ignorar"):
+    # menos consultas y no hace falta pedir la lista de la zona.
+    mios = sorted(c for c, n in NOMBRES.items() if n.lower() != "ignorar")
+    if mios:
+        return mios
     puntos = api.listar(leer_zona())
     return sorted({(p.get("locationData") or {}).get("cuprId") for p in puntos} - {None})
 
