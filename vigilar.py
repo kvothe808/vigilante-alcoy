@@ -17,8 +17,9 @@ Variables de entorno:
                     si no se pone, vigila todos los de Iberdrola de la zona)
   ZONA              lat_min,lat_max,lon_min,lon_max (por defecto: Alcoy)
 
-Usa la misma API que el mapa público de iberdrola.es. No es oficial:
-si Iberdrola la cambia, el vigilante avisará de que no puede consultar.
+Usa la misma consulta que la app Movilidad Iberdrola (sin iniciar sesión) y,
+como plan B, la del antiguo mapa de iberdrola.es. Ninguna es oficial: si
+Iberdrola las cambia, el vigilante avisará de que no puede consultar.
 """
 
 from __future__ import annotations
@@ -31,8 +32,14 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import uuid
 
-BASE = "https://www.iberdrola.es/o/webclipb/iberdrola/puntosrecargacontroller"
+# Consulta de la app Movilidad Iberdrola (la principal desde diciembre de 2026).
+APP_BASE = "https://eva.iberdrola.com/veappapi/map"
+APP_VERSION = os.environ.get("APP_VERSION") or "4.43.1"
+
+# Consulta del antiguo mapa de la web (plan B, por si vuelve).
+BASE ="https://www.iberdrola.es/o/webclipb/iberdrola/puntosrecargacontroller"
 MAPA = "https://www.iberdrola.es/movilidad-electrica/puntos-de-recarga"
 ZONA_ALCOY = (38.670, 38.725, -0.515, -0.440)  # lat_min, lat_max, lon_min, lon_max
 
@@ -85,7 +92,82 @@ class SinDatos(RuntimeError):
     """
 
 
-class Iberdrola:
+class AppIberdrola:
+    """La misma consulta que hace la app Movilidad Iberdrola (sin iniciar sesión).
+
+    Descubierta en diciembre de 2026, cuando Iberdrola quitó el mapa de su web.
+    Devuelve los datos con el mismo formato que la web antigua.
+    """
+
+    def __init__(self) -> None:
+        import requests
+        self.s = requests.Session()
+        self.s.headers.update({
+            "Accept": "application/json",
+            "Accept-Language": "es-ES",
+            "Content-Type": "application/json; charset=UTF-8",
+            "User-Agent": f"Iberdrola/{APP_VERSION}/Dalvik/2.1.0 (Linux; U; Android 14; motorola edge 40)",
+            "deviceid": str(uuid.uuid4()),
+            "deviceModel": "motorola-edge40",
+            "Plataforma": "Android",
+            "societyId": "1",
+            "versionApp": f"ANDROID-{APP_VERSION}",
+            "darkMode": "0",
+            "numLat": "38.70",
+            "numLon": "-0.47",
+        })
+
+    def calentar(self) -> None:
+        pass  # la app no necesita cookies previas
+
+    def _post(self, op: str, cuerpo: dict) -> list[dict]:
+        r = self.s.post(f"{APP_BASE}/{op}", data=json.dumps(cuerpo), timeout=20)
+        if r.status_code == 403:
+            raise Bloqueado(f"app {op}: HTTP 403")
+        if r.status_code != 200:
+            raise RuntimeError(f"app {op}: HTTP {r.status_code}")
+        if not (r.content or b"").strip():
+            raise SinDatos(f"app {op}: respuesta vacía")
+        if "json" not in (r.headers.get("content-type") or ""):
+            raise Bloqueado(f"app {op}: respuesta no JSON")
+        datos = r.json()
+        if isinstance(datos, dict):  # por si algún día lo envuelven como la web
+            datos = datos.get("entidad") or []
+        return datos or []
+
+    def listar(self, zona: tuple[float, float, float, float]) -> list[dict]:
+        lat_min, lat_max, lon_min, lon_max = zona
+        puntos = self._post("getMapChargePoints", {
+            "advantageous": False,
+            "autocharge": False,
+            "chargePointTypesCodes": [],
+            "chargerOperator": [],
+            "connectorTypeCodes": [],
+            "favoriteInd": False,
+            "iberdrola": False,
+            "latitudeMax": lat_max,
+            "latitudeMin": lat_min,
+            "loadSpeedCodes": [],
+            "longitudeMax": lon_max,
+            "longitudeMin": lon_min,
+            "parkingRestrictionsList": [],
+            "placeTypes": [],
+            "socketStatus": [],
+        })
+        # Solo la red propia de Iberdrola (tipo "P"), como hacía la web.
+        return [p for p in puntos
+                if (p.get("locationData") or {}).get("chargePointTypeCode") in ("P", None)]
+
+    def detalle(self, ids: list[int]) -> list[dict]:
+        salida: list[dict] = []
+        for i in range(0, len(ids), 20):
+            salida += self._post("getChargePoint", {"cuprId": ids[i:i + 20]})
+        return salida
+
+
+class WebIberdrola:
+    """La consulta del antiguo mapa de iberdrola.es (plan B)."""
+
     def __init__(self) -> None:
         # curl_cffi imita la "huella" de un Chrome real, lo que ayuda a pasar
         # el filtro antibots de la web. Si no está, se usa requests normal.
@@ -154,6 +236,41 @@ class Iberdrola:
         for i in range(0, len(ids), 20):
             salida += self._post("getDatosPuntoRecarga", {"cuprId": ids[i:i + 20]})
         return salida
+
+
+class Iberdrola:
+    """Prueba primero la consulta de la app y, si falla, la de la web antigua."""
+
+    def __init__(self) -> None:
+        self.app = AppIberdrola()
+        self._web: WebIberdrola | None = None
+
+    @property
+    def web(self) -> WebIberdrola:
+        if self._web is None:  # solo se abre si de verdad hace falta
+            self._web = WebIberdrola()
+        return self._web
+
+    def calentar(self) -> None:
+        if self._web is not None:
+            self._web.calentar()
+
+    def _con_plan_b(self, metodo: str, *args):
+        try:
+            return getattr(self.app, metodo)(*args)
+        except Exception as e_app:  # noqa: BLE001
+            print(f"La consulta de la app falló ({e_app}); pruebo la web", file=sys.stderr)
+            try:
+                return getattr(self.web, metodo)(*args)
+            except Exception as e_web:  # noqa: BLE001
+                print(f"La web también falló ({e_web})", file=sys.stderr)
+                raise e_app from e_web
+
+    def listar(self, zona: tuple[float, float, float, float]) -> list[dict]:
+        return self._con_plan_b("listar", zona)
+
+    def detalle(self, ids: list[int]) -> list[dict]:
+        return self._con_plan_b("detalle", ids)
 
 
 # --------------------------------------------------------------------------
